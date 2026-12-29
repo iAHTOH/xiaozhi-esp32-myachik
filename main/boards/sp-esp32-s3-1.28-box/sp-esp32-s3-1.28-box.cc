@@ -183,7 +183,9 @@ private:
         rtc_gpio_set_direction(GPIO_NUM_3, RTC_GPIO_MODE_OUTPUT_ONLY);
         rtc_gpio_set_level(GPIO_NUM_3, 1);
 
-        power_save_timer_ = new PowerSaveTimer(-1, 60, 290);
+        // Фото-режим: не гасим экран и не уходим в deep sleep по таймеру простоя
+        // (устройство работает как фоторамка/ассистент; при простое без сети остаётся на связи).
+        power_save_timer_ = new PowerSaveTimer(-1, -1, -1);
         power_save_timer_->OnEnterSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(true);
             GetBacklight()->SetBrightness(1);
@@ -518,12 +520,22 @@ private:
         int64_t idle_since_ms = 0;
         int64_t hold_until_ms = 0;
         int64_t next_fetch_ms = 0;
+        int64_t last_autostart_ms = 0;
 
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(200));
             auto& app = Application::GetInstance();
             DeviceState state = app.GetDeviceState();
             int64_t now_ms = esp_timer_get_time() / 1000;
+
+            // Локальный wake-word отключён: после загрузки/обрыва сами открываем
+            // аудиоканал и остаёмся в режиме прослушивания (сервер фильтрует «Люся»).
+            if (state == kDeviceStateIdle && WifiStation::GetInstance().IsConnected() &&
+                now_ms - last_autostart_ms >= 5000) {
+                last_autostart_ms = now_ms;
+                ESP_LOGI(TAG, "Photo: auto-start listening");
+                app.ToggleChatState();
+            }
 
             bool active_state = (state == kDeviceStateIdle || state == kDeviceStateListening);
             if (state == kDeviceStateListening && app.IsVoiceDetected()) {
