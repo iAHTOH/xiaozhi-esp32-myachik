@@ -30,8 +30,19 @@
 #include "driver/spi_common.h"
 #include "sdmmc_cmd.h"
 #include <errno.h>
+#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <cstring>
+#include "jpeg_decoder.h"
 
 #define TAG "Spotpear_ESP32_S3_1_28_BOX"
+
+// Фото на экране в режиме ожидания (HOMENET-70)
+#define PHOTO_URL "http://10.16.88.3:8092/photo.jpg"
+#define PHOTO_JPEG_MAX 64 * 1024
+#define PHOTO_REFRESH_MS 60000
+#define PHOTO_RETRY_MS 15000
 
 class Cst816d : public I2cDevice {
 public:
@@ -87,7 +98,73 @@ public:
         // 由于屏幕是圆的，所以状态栏需要增加左右内边距
         lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES * 0.33, 0);
         lv_obj_set_style_pad_right(status_bar_, LV_HOR_RES * 0.33, 0);
+
+        // Полноэкранный слой для фото (скрыт по умолчанию)
+        photo_overlay_ = lv_obj_create(lv_screen_active());
+        lv_obj_set_size(photo_overlay_, width_, height_);
+        lv_obj_set_pos(photo_overlay_, 0, 0);
+        lv_obj_set_style_radius(photo_overlay_, width_ / 2, 0);
+        lv_obj_set_style_clip_corner(photo_overlay_, true, 0);
+        lv_obj_set_style_border_width(photo_overlay_, 0, 0);
+        lv_obj_set_style_pad_all(photo_overlay_, 0, 0);
+        lv_obj_set_style_bg_color(photo_overlay_, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(photo_overlay_, LV_OPA_COVER, 0);
+        lv_obj_set_scrollbar_mode(photo_overlay_, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_clear_flag(photo_overlay_, LV_OBJ_FLAG_SCROLLABLE);
+        photo_img_ = lv_image_create(photo_overlay_);
+        lv_obj_center(photo_img_);
+        lv_obj_add_flag(photo_overlay_, LV_OBJ_FLAG_HIDDEN);
     }
+
+    uint8_t* GetPhotoBuffer(int slot) {
+        if (slot < 0 || slot > 1) {
+            return nullptr;
+        }
+        if (photo_buf_[slot] != nullptr) {
+            return photo_buf_[slot];
+        }
+        size_t bytes = static_cast<size_t>(width_) * height_ * 2;
+        photo_buf_[slot] = static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (photo_buf_[slot] == nullptr) {
+            ESP_LOGE(TAG, "Failed to allocate photo buffer (%u bytes)", (unsigned)bytes);
+            return nullptr;
+        }
+        memset(&photo_dsc_[slot], 0, sizeof(lv_image_dsc_t));
+        photo_dsc_[slot].header.magic = LV_IMAGE_HEADER_MAGIC;
+        photo_dsc_[slot].header.cf = LV_COLOR_FORMAT_RGB565;
+        photo_dsc_[slot].header.w = width_;
+        photo_dsc_[slot].header.h = height_;
+        photo_dsc_[slot].header.stride = width_ * 2;
+        photo_dsc_[slot].data_size = bytes;
+        photo_dsc_[slot].data = photo_buf_[slot];
+        return photo_buf_[slot];
+    }
+
+    void ShowPhoto(int slot) {
+        if (slot < 0 || slot > 1 || photo_buf_[slot] == nullptr) {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        if (photo_overlay_ == nullptr) {
+            return;
+        }
+        lv_image_set_src(photo_img_, &photo_dsc_[slot]);
+        lv_obj_remove_flag(photo_overlay_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(photo_overlay_);
+    }
+
+    void HidePhoto() {
+        DisplayLockGuard lock(this);
+        if (photo_overlay_ != nullptr) {
+            lv_obj_add_flag(photo_overlay_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+private:
+    lv_obj_t* photo_overlay_ = nullptr;
+    lv_obj_t* photo_img_ = nullptr;
+    lv_image_dsc_t photo_dsc_[2] = {};
+    uint8_t* photo_buf_[2] = {nullptr, nullptr};
 };
 
 class Spotpear_ESP32_S3_1_28_BOX : public WifiBoard {
@@ -372,6 +449,152 @@ private:
         });
     }
 
+    static bool FetchPhotoInto(uint8_t* out_rgb565, uint8_t* jpeg_buf, size_t jpeg_cap) {
+        auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+        if (!http) {
+            return false;
+        }
+        http->SetTimeout(5000);
+        if (!http->Open("GET", PHOTO_URL)) {
+            ESP_LOGW(TAG, "Photo: HTTP open failed");
+            return false;
+        }
+        int status = http->GetStatusCode();
+        if (status != 200) {
+            ESP_LOGW(TAG, "Photo: HTTP status %d", status);
+            http->Close();
+            return false;
+        }
+        size_t total = 0;
+        bool ok = true;
+        while (total < jpeg_cap) {
+            int ret = http->Read(reinterpret_cast<char*>(jpeg_buf) + total, jpeg_cap - total);
+            if (ret < 0) {
+                ok = false;
+                break;
+            }
+            if (ret == 0) {
+                break;
+            }
+            total += static_cast<size_t>(ret);
+        }
+        http->Close();
+        if (!ok || total < 100 || total >= jpeg_cap) {
+            ESP_LOGW(TAG, "Photo: download failed (%u bytes)", (unsigned)total);
+            return false;
+        }
+
+        esp_jpeg_image_cfg_t cfg = {};
+        cfg.indata = jpeg_buf;
+        cfg.indata_size = total;
+        cfg.outbuf = out_rgb565;
+        cfg.outbuf_size = static_cast<uint32_t>(DISPLAY_WIDTH * DISPLAY_HEIGHT * 2);
+        cfg.out_format = JPEG_IMAGE_FORMAT_RGB565;
+        cfg.out_scale = JPEG_IMAGE_SCALE_0;
+        cfg.flags.swap_color_bytes = 0;  // LVGL RGB565 = little-endian
+        esp_jpeg_image_output_t out = {};
+        esp_err_t err = esp_jpeg_decode(&cfg, &out);
+        if (err != ESP_OK || out.width != DISPLAY_WIDTH || out.height != DISPLAY_HEIGHT) {
+            ESP_LOGW(TAG, "Photo: decode failed %s (%ux%u)", esp_err_to_name(err), out.width, out.height);
+            return false;
+        }
+        ESP_LOGI(TAG, "Photo: decoded %u bytes JPEG -> %ux%u", (unsigned)total, out.width, out.height);
+        return true;
+    }
+
+    void PhotoSlideshowLoop() {
+        auto* display = static_cast<CustomLcdDisplay*>(display_);
+        uint8_t* jpeg_buf = static_cast<uint8_t*>(heap_caps_malloc(PHOTO_JPEG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (jpeg_buf == nullptr) {
+            ESP_LOGE(TAG, "Photo: failed to allocate JPEG buffer");
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(3000));
+
+        int active_slot = -1;
+        int next_slot = 0;
+        bool has_photo = false;
+        bool photo_shown = false;
+        int64_t idle_since_ms = 0;
+        int64_t hold_until_ms = 0;
+        int64_t next_fetch_ms = 0;
+
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            auto& app = Application::GetInstance();
+            DeviceState state = app.GetDeviceState();
+            int64_t now_ms = esp_timer_get_time() / 1000;
+
+            bool active_state = (state == kDeviceStateIdle || state == kDeviceStateListening);
+            if (state == kDeviceStateListening && app.IsVoiceDetected()) {
+                // Пользователь говорит: прячем фото и ждём паузу после реплики.
+                hold_until_ms = now_ms + 8000;
+            }
+
+            if (!active_state) {
+                if (photo_shown) {
+                    display->HidePhoto();
+                    photo_shown = false;
+                    ESP_LOGI(TAG, "Photo: hidden (state=%d)", (int)state);
+                }
+                if (hold_until_ms < now_ms + 3000) {
+                    hold_until_ms = now_ms + 3000;
+                }
+                idle_since_ms = 0;
+                continue;
+            }
+
+            if (now_ms < hold_until_ms) {
+                if (photo_shown) {
+                    display->HidePhoto();
+                    photo_shown = false;
+                }
+                idle_since_ms = 0;
+                continue;
+            }
+
+            if (idle_since_ms == 0) {
+                idle_since_ms = now_ms;
+            }
+
+            // Сначала показываем закэшированное фото, затем обновляем раз в минуту.
+            if (has_photo && !photo_shown && now_ms - idle_since_ms >= 1200) {
+                display->ShowPhoto(active_slot);
+                photo_shown = true;
+                ESP_LOGI(TAG, "Photo: shown cached");
+            }
+
+            if (now_ms >= next_fetch_ms && now_ms - idle_since_ms >= 2000) {
+                if (!WifiStation::GetInstance().IsConnected()) {
+                    next_fetch_ms = now_ms + 5000;
+                    continue;
+                }
+                uint8_t* buf = display->GetPhotoBuffer(next_slot);
+                if (buf == nullptr) {
+                    next_fetch_ms = now_ms + 30000;
+                    continue;
+                }
+                if (FetchPhotoInto(buf, jpeg_buf, PHOTO_JPEG_MAX)) {
+                    active_slot = next_slot;
+                    next_slot = 1 - next_slot;
+                    has_photo = true;
+                    display->ShowPhoto(active_slot);
+                    photo_shown = true;
+                    next_fetch_ms = now_ms + PHOTO_REFRESH_MS;
+                } else {
+                    next_fetch_ms = now_ms + PHOTO_RETRY_MS;
+                }
+            }
+        }
+    }
+
+    void StartPhotoSlideshow() {
+        xTaskCreate([](void* arg) {
+            static_cast<Spotpear_ESP32_S3_1_28_BOX*>(arg)->PhotoSlideshowLoop();
+            vTaskDelete(nullptr);
+        }, "photo_slideshow", 8192, this, 2, nullptr);
+    }
+
 public:
     Spotpear_ESP32_S3_1_28_BOX() : boot_button_(BOOT_BUTTON_GPIO) {
 
@@ -388,6 +611,7 @@ public:
         InitializeSdCard();
         InitializeButtons();
         GetBacklight()->RestoreBrightness();
+        StartPhotoSlideshow();
     }
 
     virtual Led* GetLed() override {
