@@ -521,23 +521,20 @@ private:
         int64_t hold_until_ms = 0;
         int64_t next_fetch_ms = 0;
         int64_t last_autostart_ms = 0;
+        int64_t voice_start_ms = 0;
         DeviceState last_state = kDeviceStateUnknown;
-        int last_voice = -1;
+        bool voice_holding = false;
 
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(200));
             auto& app = Application::GetInstance();
             DeviceState state = app.GetDeviceState();
             int64_t now_ms = esp_timer_get_time() / 1000;
-            int voice = app.IsVoiceDetected() ? 1 : 0;
+            bool voice = app.IsVoiceDetected();
 
             if (state != last_state) {
-                ESP_LOGI(TAG, "Photo: state %d -> %d (voice=%d)", (int)last_state, (int)state, voice);
+                ESP_LOGI(TAG, "Photo: state %d -> %d", (int)last_state, (int)state);
                 last_state = state;
-            }
-            if (voice != last_voice) {
-                ESP_LOGI(TAG, "Photo: voice=%d (state=%d)", voice, (int)state);
-                last_voice = voice;
             }
 
             // Локальный wake-word отключён: после загрузки/обрыва сами открываем
@@ -549,22 +546,42 @@ private:
                 app.ToggleChatState();
             }
 
-            bool active_state = (state == kDeviceStateIdle || state == kDeviceStateListening);
-            if (state == kDeviceStateListening && voice) {
-                // Пользователь говорит: прячем фото и ждём паузу после реплики.
-                hold_until_ms = now_ms + 8000;
+            // Короткие шорохи (< 0.9 с) не прячут фото; устойчивая речь — прячет.
+            bool persistent_voice = false;
+            if (state == kDeviceStateListening) {
+                if (voice) {
+                    if (voice_start_ms == 0) {
+                        voice_start_ms = now_ms;
+                    }
+                    persistent_voice = (now_ms - voice_start_ms >= 900);
+                } else {
+                    voice_start_ms = 0;
+                }
+            } else {
+                voice_start_ms = 0;
+            }
+            if (persistent_voice) {
+                hold_until_ms = now_ms + 2000;
+                if (!voice_holding) {
+                    voice_holding = true;
+                    ESP_LOGI(TAG, "Photo: hiding for speech");
+                }
+            } else if (voice_holding && state != kDeviceStateListening) {
+                voice_holding = false;
             }
 
+            bool active_state = (state == kDeviceStateIdle || state == kDeviceStateListening);
             if (!active_state) {
                 if (photo_shown) {
                     display->HidePhoto();
                     photo_shown = false;
                     ESP_LOGI(TAG, "Photo: hidden (state=%d)", (int)state);
                 }
-                if (hold_until_ms < now_ms + 3000) {
-                    hold_until_ms = now_ms + 3000;
+                if (hold_until_ms < now_ms + 1500) {
+                    hold_until_ms = now_ms + 1500;
                 }
                 idle_since_ms = 0;
+                voice_holding = false;
                 continue;
             }
 
@@ -576,19 +593,20 @@ private:
                 idle_since_ms = 0;
                 continue;
             }
+            voice_holding = false;
 
             if (idle_since_ms == 0) {
                 idle_since_ms = now_ms;
             }
 
             // Сначала показываем закэшированное фото, затем обновляем раз в минуту.
-            if (has_photo && !photo_shown && now_ms - idle_since_ms >= 1200) {
+            if (has_photo && !photo_shown && now_ms - idle_since_ms >= 800) {
                 display->ShowPhoto(active_slot);
                 photo_shown = true;
                 ESP_LOGI(TAG, "Photo: shown cached");
             }
 
-            if (now_ms >= next_fetch_ms && now_ms - idle_since_ms >= 2000) {
+            if (now_ms >= next_fetch_ms && now_ms - idle_since_ms >= 1500) {
                 if (!WifiStation::GetInstance().IsConnected()) {
                     next_fetch_ms = now_ms + 5000;
                     continue;
