@@ -49,4 +49,10 @@
 
 #define DISPLAY_SPI_SCLK_HZ     (40 * 1000 * 1000)
 
+// SD card slot (microSD/TF, 1-bit SDMMC; documented by Spotpear wiki/demo)
+#define SD_SDMMC_CLK GPIO_NUM_17
+#define SD_SDMMC_CMD GPIO_NUM_18
+#define SD_SDMMC_D0  GPIO_NUM_21
+#define SD_SDMMC_D3  GPIO_NUM_13
+
 #endif // _BOARD_CONFIG_H_

@@ -24,6 +24,9 @@
 #include "power_save_timer.h"
 #include <esp_sleep.h>
 #include <driver/rtc_io.h>
+#include "esp_vfs_fat.h"
+#include "driver/sdmmc_host.h"
+#include "sdmmc_cmd.h"
 
 #define TAG "Spotpear_ESP32_S3_1_28_BOX"
 
@@ -245,6 +248,52 @@ private:
 
     }
 
+    void InitializeSdCard() {
+        ESP_LOGI(TAG, "Init SD card (SDMMC 1-bit CLK=17 CMD=18 D0=21)");
+        // Как в демо Spotpear: D3 (CS) держим высоким, данные только по D0
+        gpio_config_t d3_conf = {};
+        d3_conf.pin_bit_mask = 1ULL << SD_SDMMC_D3;
+        d3_conf.mode = GPIO_MODE_OUTPUT;
+        d3_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+        d3_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        d3_conf.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&d3_conf);
+        gpio_set_level(SD_SDMMC_D3, 1);
+
+        sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+        host.max_freq_khz = 8000;
+        sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
+        slot_config.width = 1;
+        slot_config.clk = SD_SDMMC_CLK;
+        slot_config.cmd = SD_SDMMC_CMD;
+        slot_config.d0 = SD_SDMMC_D0;
+
+        esp_vfs_fat_sdmmc_mount_config_t mount_config = {};
+        mount_config.format_if_mount_failed = false;
+        mount_config.max_files = 5;
+        mount_config.allocation_unit_size = 16 * 1024;
+
+        sdmmc_card_t* card = nullptr;
+        esp_err_t ret = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot_config, &mount_config, &card);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "SD mount failed: %s", esp_err_to_name(ret));
+            return;
+        }
+        sdmmc_card_print_info(stdout, card);
+        uint64_t total_bytes = 0, free_bytes = 0;
+        if (esp_vfs_fat_info("/sdcard", &total_bytes, &free_bytes) == ESP_OK) {
+            ESP_LOGI(TAG, "SD mounted: total=%llu MB free=%llu MB", (unsigned long long)(total_bytes >> 20), (unsigned long long)(free_bytes >> 20));
+        }
+        FILE* f = fopen("/sdcard/xiaozhi_sd_test.txt", "w");
+        if (f) {
+            fprintf(f, "SD OK: custom xiaozhi v2.0.3 board=sp-esp32-s3-1.28-box\n");
+            fclose(f);
+            ESP_LOGI(TAG, "SD test file written: /sdcard/xiaozhi_sd_test.txt");
+        } else {
+            ESP_LOGE(TAG, "SD test file write failed");
+        }
+    }
+
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
@@ -268,6 +317,7 @@ public:
         InitializeCodecI2c();
         InitializeSpi();
         InitializeGc9a01Display();
+        InitializeSdCard();
         InitializeButtons();
         GetBacklight()->RestoreBrightness();
     }
