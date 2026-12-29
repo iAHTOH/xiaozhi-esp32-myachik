@@ -7,10 +7,13 @@
 
 1. **SD-карта (microSD/TF, SDMMC 1-bit)** — `main/boards/sp-esp32-s3-1.28-box/config.h` и `sp-esp32-s3-1.28-box.cc`:
    - пины: `CLK=GPIO17`, `CMD=GPIO18`, `D0=GPIO21`, `D3=GPIO13` (по wiki/demo Spotpear);
-   - `InitializeSdCard()`: D3 удерживается высоким, `esp_vfs_fat_sdmmc_mount("/sdcard", ...)`, 8 МГц, 1-bit, `format_if_mount_failed=false`;
-   - при успешном монтировании пишет тестовый файл `/sdcard/xiaozhi_sd_test.txt` и логирует размер/свободное место; ошибка монтирования не блокирует загрузку.
-2. **Локальный wake-word отключён** (`CONFIG_WAKE_WORD_DISABLED=y`, `CONFIG_USE_AFE_WAKE_WORD`/`CONFIG_SEND_WAKE_WORD_DATA` выключены): прошивка, как и стоковая, постоянно шлёт звук на сервер, а кодовое слово «Люся» фильтрует сервер. Иначе встроенный WakeNet требует «Нихао Сяожи».
-3. **Убрана зависимость `espressif2022/image_player`** из `main/idf_component.yml` — версии `1.1.0~1` нет в реестре, компонент для этой платы не используется (иначе сборка падает на version solving).
+   - попытки по порядку: SDMMC 1-bit 8 МГц → SDMMC 1 МГц с внутренними pull-up → SDSPI (SPI2, CS=13, MOSI=18, SCK=17, MISO=21, 4 МГц);
+   - при успехе монтирует `/sdcard` и пишет проверочный файл **`/sdcard/sdtest.txt`** (8.3-имя: `CONFIG_FATFS_LFN_NONE=y`, длинные имена не поддерживаются), читает его обратно и логирует размер/свободное место; ошибка не блокирует загрузку;
+   - проверено на карте 2 ГБ FAT32 (SDSC, 1838 МБ): `SD mounted via SDMMC (freq=8000)`, файл `sdtest.txt` записан и прочитан.
+2. **Локальный wake-word отключён** (`CONFIG_WAKE_WORD_DISABLED=y`, `CONFIG_USE_AFE_WAKE_WORD`/`CONFIG_SEND_WAKE_WORD_DATA` выключены): прошивка, как и стоковая, постоянно шлёт звук на сервер, а кодовое слово «Люся» фильтрует сервер. Иначе встроенный WakeNet требовал «Нихао Сяожи».
+3. **Русский интерфейс** (`CONFIG_LANGUAGE_RU_RU=y`) вместо китайского по умолчанию.
+4. **Отладочная консоль по USB-Serial/JTAG** (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`, 115200) — логи видны на `/dev/ttyACM0` (при сбросе/загрузке).
+5. **Убрана зависимость `espressif2022/image_player`** из `main/idf_component.yml` — версии `1.1.0~1` нет в реестре, компонент для этой платы не используется.
 
 ## Сборка
 
@@ -21,7 +24,7 @@ docker run --rm -v "$PWD":/project -w /project espressif/idf:release-v5.4 \
   bash -lc 'git config --global --add safe.directory /project; ./myachik/build.sh'
 ```
 
-Скрипт `myachik/build.sh` ставит target `esp32s3`, выбирает плату `CONFIG_BOARD_TYPE_ESP32_S3_1_28_BOX=y`, отключает локальный wake-word и запускает `idf.py build`.
+Скрипт `myachik/build.sh` ставит target `esp32s3`, выбирает плату `CONFIG_BOARD_TYPE_ESP32_S3_1_28_BOX=y`, отключает локальный wake-word, включает русский язык и USB-консоль, запускает `idf.py build`.
 
 ## Прошивка (NVS с Wi-Fi/OTA сохраняется!)
 
@@ -40,6 +43,11 @@ esptool --chip esp32s3 --port /dev/ttyACM0 --baud 460800 \
 
 NVS (`0x9000`) не затрагивается: Wi-Fi `iahtoh.ru`, OTA URL и Client-ID сохраняются.
 После прошивки при необходимости коротко нажать кнопку на устройстве.
+
+## Отладка
+
+Логи загрузки: сбросить плату (`esptool --port /dev/ttyACM0 read-mac` или кнопка) и сразу читать `/dev/ttyACM0` на 115200.
+Признаки: `SD mounted via SDMMC/SDSPI`, `SD mounted: total=... MB`, `SD test file written: /sdcard/sdtest.txt`.
 
 ## Откат
 

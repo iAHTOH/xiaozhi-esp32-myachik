@@ -17,4 +17,10 @@ echo 'CONFIG_BOARD_TYPE_ESP32_S3_1_28_BOX=y' >> sdkconfig
 sed -i 's/^CONFIG_USE_AFE_WAKE_WORD=y/# CONFIG_USE_AFE_WAKE_WORD is not set/' sdkconfig
 sed -i 's/^# CONFIG_WAKE_WORD_DISABLED is not set/CONFIG_WAKE_WORD_DISABLED=y/' sdkconfig
 sed -i 's/^CONFIG_SEND_WAKE_WORD_DATA=y/# CONFIG_SEND_WAKE_WORD_DATA is not set/' sdkconfig
+# Русский интерфейс
+sed -i '/^CONFIG_LANGUAGE_/d' sdkconfig
+echo 'CONFIG_LANGUAGE_RU_RU=y' >> sdkconfig
+# Консоль отладки по USB-Serial/JTAG (порт /dev/ttyACM0, 115200)
+sed -i 's/^CONFIG_ESP_CONSOLE_UART_DEFAULT=y/# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set/' sdkconfig
+sed -i 's/^# CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is not set/CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y/' sdkconfig
 idf.py build
