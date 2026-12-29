@@ -521,12 +521,24 @@ private:
         int64_t hold_until_ms = 0;
         int64_t next_fetch_ms = 0;
         int64_t last_autostart_ms = 0;
+        DeviceState last_state = kDeviceStateUnknown;
+        int last_voice = -1;
 
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(200));
             auto& app = Application::GetInstance();
             DeviceState state = app.GetDeviceState();
             int64_t now_ms = esp_timer_get_time() / 1000;
+            int voice = app.IsVoiceDetected() ? 1 : 0;
+
+            if (state != last_state) {
+                ESP_LOGI(TAG, "Photo: state %d -> %d (voice=%d)", (int)last_state, (int)state, voice);
+                last_state = state;
+            }
+            if (voice != last_voice) {
+                ESP_LOGI(TAG, "Photo: voice=%d (state=%d)", voice, (int)state);
+                last_voice = voice;
+            }
 
             // Локальный wake-word отключён: после загрузки/обрыва сами открываем
             // аудиоканал и остаёмся в режиме прослушивания (сервер фильтрует «Люся»).
@@ -538,7 +550,7 @@ private:
             }
 
             bool active_state = (state == kDeviceStateIdle || state == kDeviceStateListening);
-            if (state == kDeviceStateListening && app.IsVoiceDetected()) {
+            if (state == kDeviceStateListening && voice) {
                 // Пользователь говорит: прячем фото и ждём паузу после реплики.
                 hold_until_ms = now_ms + 8000;
             }
